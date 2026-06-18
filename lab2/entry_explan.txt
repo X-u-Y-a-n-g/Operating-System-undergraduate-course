@@ -1,0 +1,86 @@
+#include <mmu.h>
+#include <memlayout.h>
+
+    .section .text,"ax",%progbits#把后续代码放进可执行、可分配的 .text 段
+    .globl kern_entry
+kern_entry:
+    # a0: hartid
+    # a1: dtb physical address
+    # save hartid and dtb address，是启动的CPU序号和设备树二进制（DTB）的 物理地址
+    la t0, boot_hartid
+    sd a0, 0(t0)
+    la t0, boot_dtb
+    sd a1, 0(t0)
+
+    # t0 := 三级页表的虚拟地址，是boot_page_table_sv39的高20位，空间有4KB刚好对应低12位
+    lui     t0, %hi(boot_page_table_sv39)
+    # t1 := 0xffffffff40000000 即虚实映射偏移量
+    li      t1, 0xffffffffc0000000 - 0x80000000#0xffffffffc0000000是内核的虚拟地址，0x80000000是内核实际加载的物理地址
+    # t0 减去虚实映射偏移量 0xffffffff40000000，变为三级页表的物理地址
+    sub     t0, t0, t1
+    # t0 >>= 12，变为三级页表的物理页号
+    srli    t0, t0, 12
+
+    # t1 := 8 << 60，设置 satp 的 MODE 字段为 Sv39，MODE 字段位于 超级页表寄存器 satp的最高 4 位，MODE值为8就表示Sv39
+    li      t1, 8 << 60
+    # 将刚才计算出的预设三级页表物理页号附加到 satp 中
+    or      t0, t0, t1
+    # 将算出的 t0(即新的MODE|页表基址物理页号) 覆盖到 satp 中
+    csrw    satp, t0
+    # 使用 sfence.vma 指令刷新 TLB
+    sfence.vma
+    # 从此，我们给内核搭建出了一个完美的虚拟内存空间！
+    #nop # 可能映射的位置有些bug。。插入一个nop
+    
+    # 我们在虚拟内存空间中：随意将 sp 设置为虚拟地址！
+    lui sp, %hi(bootstacktop)#bootstacktop 的虚拟地址在链接期就固定在 0xFFFF_FFFF_C02x_0000 左右，boot_page_table_sv39 的最后一个条目把0xFFFF_FFFF_C000_0000 – 0xFFFF_FFFF_FFFF_FFFF 整体映射到 物理 0x8000_0000 开始的 1 GB
+
+    # 我们在虚拟内存空间中：随意跳转到虚拟地址！
+    # 跳转到 kern_init
+    lui t0, %hi(kern_init)#高20位
+    addi t0, t0, %lo(kern_init)#低12位
+    jr t0
+
+.section .data
+    # .align 2^12
+    .align PGSHIFT
+    .global bootstack
+bootstack:
+    .space KSTACKSIZE
+    .global bootstacktop
+bootstacktop:
+
+.section .data
+    # 由于我们要把这个页表放到一个页里面，因此必须 12 位对齐
+    .align PGSHIFT
+    .global boot_page_table_sv39
+# 分配 4KiB 内存给预设的三级页表
+boot_page_table_sv39:
+    # 0xffffffff_c0000000 map to 0x80000000 (1G) 符号的BASE_ADDRESS = 0xFFFFFFFFC0200000;
+    # 前 511 个页表项均设置为 0 ，因此 V=0 ，意味着是空的(unmapped)
+    .zero 8 * 511#每项8字节0
+    # 设置最后一个页表项，PPN=0x80000，标志位 VRWXAD 均为 1
+    .quad (0x80000 << 10) | 0xcf # VRWXAD
+    #位  数值        含义
+    #------------------------------------------------------------------
+    #[9:0]  0x0CF    标志位字段
+    #   bit 0  V = 1   有效
+    #   bit 1  R = 1   可读
+    #   bit 2  W = 1   可写
+    #   bit 3  X = 1   可执行
+    #   bit 4  U = 1   用户态也可访问（这里内核页，一般不用）
+    #   bit 5  G = 1   全局映射，切换地址空间时不刷 TLB
+    #   bit 6  A = 1   Accessed，硬件会置位表示被访问过
+    #   bit 7  D = 1   Dirty，硬件会置位表示被写过
+    #   bit 8  RSW=0  留给软件，无用
+    #   bit 9  RSW=0
+
+    #[18:10] 0x000   PPN[0] = 0   4 KiB 页时直接给出物理页号低 9 位
+    #[27:19] 0x000   PPN[1] = 0   中间 9 位，指向下一级页表的物理页号低 18 位
+    #[53:28] 0x80000 PPN[2] = 0x80000 高 26 位
+    .global boot_hartid
+boot_hartid:
+    .quad 0
+    .global boot_dtb
+boot_dtb:
+    .quad 0

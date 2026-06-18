@@ -1,0 +1,245 @@
+PROJ	:= lab1 #Makefile的实验名称
+EMPTY	:=#空串，辅助生成空格或清空变量
+SPACE	:= $(EMPTY) $(EMPTY)#变量赋值时，行首/行尾的空格会被自动去掉，所以需要在空变量中夹一个空格
+SLASH	:= /#拼接路径用
+
+V       := @#在命令前加V就是在命令前加@，表示不回显，-表示回显且忽略错误
+
+#ifndef GCCPREFIX
+GCCPREFIX := riscv64-unknown-elf-#对交叉编译工具链赋前缀，如gcc变为riscv64-unknown-elf-gcc
+#endif
+
+ifndef QEMU
+QEMU := qemu-system-riscv64#qemu可执行文件
+endif
+
+
+# eliminate default suffix rules
+.SUFFIXES: .c .S .h#使用这些特殊后缀来制定自己的规则
+
+# delete target files if there is an error (or make is interrupted)
+.DELETE_ON_ERROR:#只要目标在构建过程中出错（或 Ctrl-C 中断），就自动把已部分生成的目标文件删掉，避免留下“坏文件”
+
+# define compiler and flags
+HOSTCC		:= gcc
+HOSTCFLAGS	:= -Wall -O2#选择的编译器为gcc，选项Wall打开 gcc 的常规警告集合（并非“所有”警告，但已包含大部分常用检查，如未用变量、括号缺失、函数未声明等）
+
+GDB		:= $(GCCPREFIX)gdb#采用riscv交叉编译的调试器gdb
+
+CC		:= $(GCCPREFIX)gcc#riscv交叉编译的gcc
+CFLAGS  := -mcmodel=medany -std=gnu99 -Wno-unused -Werror#允许整个地址空间任意放置；按 ISO C99 标准来解析源码；把“未使用变量/函数/参数”这一类警告关闭；出现警告即中止编译
+CFLAGS	+= -fno-builtin -Wall -O2 -nostdinc $(DEFS)#不承认 GCC 内建函数；常用警告集合；O2优化；不要自动搜索系统默认头文件目录；DEFS为空，追加选项接口
+CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections#关闭“栈保护 Canary”机制；把每个函数放进独立的 ELF 段；把每个数据放进独立的 ELF 段
+CFLAGS	+= -g#生成 DWARF 调试信息
+CTYPE	:= c S#文件类型列表，用于给Makefile找对应文件
+
+LD      := $(GCCPREFIX)ld#把若干 .o 文件和库链接成最终可执行文件或裸机映像
+LDFLAGS	:= -m elf64lriscv#输出文件格式采用 64 位 RISC-V 的 ELF 规范
+LDFLAGS	+= -nostdlib --gc-sections#不要自动链接宿主机的启动文件和标准库
+
+OBJCOPY := $(GCCPREFIX)objcopy#elf转bin
+OBJDUMP := $(GCCPREFIX)objdump#“查看、反汇编、校验”目标文件
+
+COPY	:= cp#UNIX工具
+MKDIR   := mkdir -p
+MV		:= mv
+RM		:= rm -f
+AWK		:= awk
+SED		:= sed
+SH		:= sh
+TR		:= tr
+TOUCH	:= touch -c
+
+OBJDIR	:= obj#两个都是文件存放地址
+BINDIR	:= bin
+
+ALLOBJS	:=#每编译一个文件都会把对应的 .o 文件名追加到 ALLOBJS，把依赖文件（*.d）追加到 ALLDEPS，把最终目标追加到 TARGETS
+ALLDEPS	:=
+TARGETS	:=
+
+include tools/function.mk
+#| 函数/模板                    | 作用                                                                     |
+#| ------------------------ | ---------------------------------------------------------------------- |
+#| `listf`                  | 在指定目录下按扩展名过滤得到源文件列表。                                                   |
+#| `toobj`                  | 把源文件路径转换成对应 `.o` 目标文件路径（可带 packet 子目录）。                                |
+#| `todep`                  | 把 `.o` 路径替换成 `.d` 依赖文件路径。                                              |
+#| `totarget`               | 给短名字加前缀 `bin/`，得到最终可执行文件路径。                                            |
+#| `packetname`             | 给 packet 名加前缀 `__objs_`，避免变量冲突。                                        |
+#| `cc_template`            | 为**单个源文件**生成两条规则：`.d` 依赖文件规则 + `.o` 编译规则，并登记到 `ALLOBJS`。               |
+#| `do_cc_compile`          | 对一批文件循环调用 `cc_template`，批量生成编译规则。                                      |
+#| `do_add_files_to_packet` | 把一批源文件编进指定 packet（内部调用 `cc_template` 生成规则，并把生成的 `.o` 列表追加到 packet 变量）。 |
+#| `do_add_objs_to_packet`  | 把现成的 `.o` 文件名直接追加到某个 packet 变量。                                        |
+#| `do_create_target`       | 把若干 packet + 零散 `.o` 链接成最终目标（ELF 等），并登记到 `TARGETS`。                    |
+#| `do_finish_all`          | 收集全部 `.d` 依赖文件路径，并创建所需输出目录。                                            |
+#| 包装接口（用户直接调用）     | 功能                                      |
+#| ---------------- | --------------------------------------- |
+#| `cc_compile`     | 立即为一批文件生成编译规则（裸文件→`.o`）。                |
+#| `add_files`      | 把源文件加入某个 packet 并生成编译规则。                |
+#| `add_objs`       | 把已有 `.o` 文件名登记进 packet。                 |
+#| `create_target`  | 定义一个最终可执行文件，指定由哪些 packet 和额外 `.o` 链接而成。 |
+#| `read_packet`    | 取出某个 packet 里登记的所有 `.o` 文件名，供外部使用。      |
+#| `add_dependency` | 手动给某目标追加依赖文件。                           |
+#| `finish_all`     | 收尾：生成依赖列表与目录创建规则；Makefile 末尾调用一次即可。     |
+
+listf_cc = $(call listf,$(1),$(CTYPE))#给定目录列表，返回其下所有 .c 和 .S 文件。
+
+# for cc
+add_files_cc = $(call add_files,$(1),$(CC),$(CFLAGS) $(3),$(2),$(4))#把一批源文件按“交叉编译”加入某个 packet
+create_target_cc = $(call create_target,$(1),$(2),$(3),$(CC),$(CFLAGS))#按“交叉编译”生成一个可执行目标
+
+# for hostcc
+add_files_host = $(call add_files,$(1),$(HOSTCC),$(HOSTCFLAGS),$(2),$(3))#宿主机编译
+create_target_host = $(call create_target,$(1),$(2),$(3),$(HOSTCC),$(HOSTCFLAGS))#宿主机编译
+
+cgtype = $(patsubst %.$(2),%.$(3),$(1))#把后缀 (2)换成(3)
+objfile = $(call toobj,$(1))#把源文件路径映射到 obj/xxx.o
+asmfile = $(call cgtype,$(call toobj,$(1)),o,asm)#映射到 obj/xxx.asm（反汇编）
+outfile = $(call cgtype,$(call toobj,$(1)),o,out)#映射到.out 裸二进制
+symfile = $(call cgtype,$(call toobj,$(1)),o,sym)#映射到符号表
+
+# for match pattern用来判断当前 make 目标是否在“无需包含依赖文件”的列表里
+match = $(shell echo $(2) | $(AWK) '{for(i=1;i<=NF;i++){if(match("$(1)","^"$$(i)"$$")){exit 1;}}}'; echo $$?)
+
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+# include kernel/user
+
+INCLUDE	+= libs #把 libs/ 加入头文件搜索路径
+
+CFLAGS	+= $(addprefix -I,$(INCLUDE))
+
+LIBDIR	+= libs
+
+$(call add_files_cc,$(call listf_cc,$(LIBDIR)),libs,)#把 libs/ 下所有 .c/.S 用交叉编译器编译，并把生成的 .o 归到 libs 这个“包”里
+
+# -------------------------------------------------------------------
+# kernel内核专属头文件搜索目录、源码目录、专属 CFLAGS
+
+KINCLUDE	+= kern/debug/ \
+			   kern/driver/ \
+			   kern/trap/ \
+			   kern/libs/\
+			   kern/mm/ \
+			   kern/arch/
+
+KSRCDIR		+= kern/init \
+			   kern/debug \
+			   kern/libs \
+			   kern/driver \
+			   kern/trap \
+			   kern/mm
+
+KCFLAGS		+= $(addprefix -I,$(KINCLUDE))
+
+$(call add_files_cc,$(call listf_cc,$(KSRCDIR)),kernel,$(KCFLAGS))#把内核所有 .c/.S 编译成 .o，并归到 kernel 包
+
+KOBJS	= $(call read_packet,kernel libs)#取出 kernel 和 libs 两个包内所有 .o 文件列表，准备链接
+
+# create kernel target
+kernel = $(call totarget,kernel)#totarget 函数把短名字 kernel 展开成 bin/kernel
+
+$(kernel): tools/kernel.ld#链接脚本必须先存在
+
+$(kernel): $(KOBJS)#只要任何 .o 比 bin/kernel 新，这条规则就会被触发
+	@echo + ld $@#不回显
+	$(V)$(LD) $(LDFLAGS) -T tools/kernel.ld -o $@ $(KOBJS)#将取出的文件进行不回显链接，用的链接器是riscv64-unknown-elf-ld，选项已经在上面解释过了，用自定义脚本kernel.ld安排段地址（BASE_ADDRESS = 0x80200000），把所有 .o 合成一个 ELF 格式的内核映像
+	@$(OBJDUMP) -S $@ > $(call asmfile,kernel)
+	@$(OBJDUMP) -t $@ | $(SED) '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(call symfile,kernel)#生成一份反汇编和一份符号表
+
+$(call create_target,kernel)#加入 TARGETS 列表
+
+# -------------------------------------------------------------------
+# create ucore.img
+UCOREIMG	:= $(call totarget,ucore.img)#裸机镜像文件名：bin/ucore.img
+
+
+$(UCOREIMG): $(kernel)
+	$(OBJCOPY) $(kernel) --strip-all -O binary $@#用 objcopy 把 ELF 格式的 kernel 转成纯二进制bin，得到可直接被 QEMU -device loader 加载的 ucore.img，后缀不重要，是bin就行
+
+$(call create_target,ucore.img)#加入 TARGETS 列表
+
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+$(call finish_all)#生成依赖列表与目录创建规则
+
+IGNORE_ALLDEPS	= clean \
+				  dist-clean \
+				  grade \
+				  touch \
+				  print-.+ \
+				  handin
+
+ifeq ($(call match,$(MAKECMDGOALS),$(IGNORE_ALLDEPS)),0)
+-include $(ALLDEPS)
+endif
+
+# files for grade script
+
+TARGETS: $(TARGETS)
+
+.DEFAULT_GOAL := TARGETS
+
+.PHONY: qemu 
+qemu: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
+#	$(V)$(QEMU) -kernel $(UCOREIMG) -nographic
+	$(V)$(QEMU) \
+		-machine virt \
+		-nographic \
+		-bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000#一键运行：先保证镜像最新，然后用 QEMU virt 机器模型启动，把裸镜像加载到物理地址 0x80200000
+
+debug: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
+	$(V)$(QEMU) \
+		-machine virt \
+		-nographic \
+		-bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000\
+		-s -S#让 QEMU 停在 1234 端口等 GDB 连接
+
+gdb:
+	riscv64-unknown-elf-gdb \
+    -ex 'file bin/kernel' \
+    -ex 'set arch riscv:rv64' \
+    -ex 'target remote localhost:1234'
+
+	
+.PHONY: grade touch
+
+GRADE_GDB_IN	:= .gdb.in
+GRADE_QEMU_OUT	:= .qemu.out
+HANDIN			:= proj$(PROJ)-handin.tar.gz
+
+TOUCH_FILES		:= kern/trap/trap.c
+
+MAKEOPTS		:= --quiet --no-print-directory
+
+grade:
+	$(V)$(MAKE) $(MAKEOPTS) clean
+	$(V)$(SH) tools/grade.sh
+
+touch:
+	$(V)$(foreach f,$(TOUCH_FILES),$(TOUCH) $(f))
+
+print-%:
+	@echo $($(shell echo $(patsubst print-%,%,$@) | $(TR) [a-z] [A-Z]))
+
+.PHONY: clean dist-clean handin packall tags
+clean:
+	$(V)$(RM) $(GRADE_GDB_IN) $(GRADE_QEMU_OUT) cscope* tags
+	-$(RM) -r $(OBJDIR) $(BINDIR)
+
+dist-clean: clean
+	-$(RM) $(HANDIN)
+
+handin: packall
+	@echo Please visit http://learn.tsinghua.edu.cn and upload $(HANDIN). Thanks!
+
+packall: clean
+	@$(RM) -f $(HANDIN)
+	@tar -czf $(HANDIN) `find . -type f -o -type d | grep -v '^\.*$$' | grep -vF '$(HANDIN)'`
+
+tags:
+	@echo TAGS ALL
+	$(V)rm -f cscope.files cscope.in.out cscope.out cscope.po.out tags
+	$(V)find . -type f -name "*.[chS]" >cscope.files
+	$(V)cscope -bq 
+	$(V)ctags -L cscope.files

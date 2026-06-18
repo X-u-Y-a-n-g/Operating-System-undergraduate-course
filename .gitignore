@@ -1,0 +1,8 @@
+*.o
+*.img
+*.d
+*.out
+*.sym
+*.asm
+/lab8/bin/
+/lab8/disk0
